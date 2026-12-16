@@ -7,6 +7,7 @@ import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 /// @title Actual Compute: ownership ledger for expert AI models trained together.
 /// @notice Lifecycle of a model:
@@ -94,7 +95,7 @@ contract ActualCompute is EIP712, Ownable2Step, ReentrancyGuard {
         uint64 joinedAt;
         uint256 shares;
         uint256 pending; // settled, not yet withdrawn
-        uint256 rewardDebt; // shares * accPerShare at last settlement
+        uint256 rewardDebt; // shares * accPerShare at last settlement, unscaled (rounded only when paid out)
     }
 
     struct Result {
@@ -211,6 +212,7 @@ contract ActualCompute is EIP712, Ownable2Step, ReentrancyGuard {
     }
 
     function withdrawPlatformFees(address token, address to) external onlyOwner nonReentrant {
+        if (to == address(0)) revert BadField();
         uint256 amount = platformFees[token];
         if (amount == 0) revert NothingToWithdraw();
         platformFees[token] = 0;
@@ -273,6 +275,8 @@ contract ActualCompute is EIP712, Ownable2Step, ReentrancyGuard {
         Contributor storage c = _contributors[modelId][account];
         bool isCreator = msg.sender == m.creator;
         if (!isCreator && msg.sender != m.vault) revert NotAllowed();
+        // a vault whose approval was revoked (or whose code changed) can no longer decide for this model
+        if (!isCreator && approvedVault[m.vault] != m.vaultCodeHash) revert VaultNotApproved();
         bool pending = c.status == MemberStatus.Applied;
         bool overridable = isCreator && accept && c.status == MemberStatus.Rejected;
         if (!pending && !overridable) revert NotPending();
@@ -317,6 +321,7 @@ contract ActualCompute is EIP712, Ownable2Step, ReentrancyGuard {
     function submitRound(RoundPayload calldata p, bytes calldata signature) external nonReentrant {
         Model storage m = _model(p.modelId);
         if (m.status != Status.Training) revert ModelClosedErr();
+        if (approvedVault[m.vault] != m.vaultCodeHash) revert VaultNotApproved();
         if (ECDSA.recover(hashRound(p), signature) != m.vault) revert BadSignature();
         if (p.round != m.rounds + 1) revert UnexpectedRound();
 
@@ -335,7 +340,7 @@ contract ActualCompute is EIP712, Ownable2Step, ReentrancyGuard {
             // settle earnings at the old share balance, then grow shares
             c.pending += _accrued(c, acc);
             c.shares += r.improvementMicro;
-            c.rewardDebt = (c.shares * acc) / ACC_SCALE;
+            c.rewardDebt = c.shares * acc;
             c.rounds += 1;
             c.lastImprovementMicro = r.improvementMicro;
             minted += r.improvementMicro;
@@ -389,8 +394,9 @@ contract ActualCompute is EIP712, Ownable2Step, ReentrancyGuard {
         if (amount == 0 || amount < m.queryPrice) revert PaymentTooLow();
         if (bytes(source).length > 64) revert BadField();
         if (m.payToken == ETH ? msg.value != amount : msg.value != 0) revert WrongPayment();
-        // Free models take no platform fee: anything paid to them goes to their owners.
-        uint256 fee = m.queryPrice == 0 ? 0 : (amount * PLATFORM_FEE_BPS) / 10_000;
+        if (!allowedToken[m.payToken]) revert TokenNotAllowed();
+        // Free models take no platform fee: anything paid to them goes to their owners. Rounded up on priced models.
+        uint256 fee = m.queryPrice == 0 ? 0 : Math.mulDiv(amount, PLATFORM_FEE_BPS, 10_000, Math.Rounding.Ceil);
         uint256 toOwners = amount - fee;
         if (m.totalShares == 0) {
             m.creatorPending += toOwners;
@@ -417,7 +423,7 @@ contract ActualCompute is EIP712, Ownable2Step, ReentrancyGuard {
             uint256 acc = m.accPerShare;
             amount += c.pending + _accrued(c, acc);
             c.pending = 0;
-            c.rewardDebt = (c.shares * acc) / ACC_SCALE;
+            c.rewardDebt = c.shares * acc;
         }
         if (amount == 0) revert NothingToWithdraw();
         emit Withdrawn(modelId, msg.sender, amount);
@@ -497,7 +503,7 @@ contract ActualCompute is EIP712, Ownable2Step, ReentrancyGuard {
     }
 
     function _accrued(Contributor storage c, uint256 acc) internal view returns (uint256) {
-        return (c.shares * acc) / ACC_SCALE - c.rewardDebt;
+        return (c.shares * acc - c.rewardDebt) / ACC_SCALE;
     }
 
     function _send(address token, address to, uint256 amount) internal {

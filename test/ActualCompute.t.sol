@@ -583,4 +583,63 @@ contract ActualComputeTest is Test {
         }
         assertGe(address(ac).balance, ac.platformFees(ETH));
     }
+
+    // ---------------------------------------------------------------- audit fixes (IMD, 2026-12-16)
+
+    function test_revoked_vault_cannot_submit_or_decide() public {
+        uint256 id = _createWith(address(usd), 10_000, ActualCompute.JoinPolicy.Approval);
+        vm.prank(alice);
+        ac.join(id, "note");
+        vm.prank(bob);
+        ac.join(id, "note");
+        vm.prank(vault);
+        ac.decide(id, alice, true);
+        vm.prank(owner);
+        ac.approveVault(vault, bytes32(0));
+        ActualCompute.RoundPayload memory p = _payload(id, 1, _one(alice), _imp1(100));
+        bytes memory sig = _sign(p, vaultPk);
+        vm.expectRevert(ActualCompute.VaultNotApproved.selector);
+        ac.submitRound(p, sig);
+        vm.prank(vault);
+        vm.expectRevert(ActualCompute.VaultNotApproved.selector);
+        ac.decide(id, bob, true);
+        vm.prank(creator); // the creator can still decide
+        ac.decide(id, bob, true);
+    }
+
+    function test_owners_never_owed_more_than_paid() public {
+        uint256 id = _create();
+        _join(id, alice);
+        _join(id, bob);
+        _round(id, 1, _two(alice, bob), _imp(3, 7));
+        _ask(id, 1_000_001);
+        _join(id, carol);
+        _round(id, 2, _two(alice, carol), _imp(11, 13));
+        _ask(id, 999_999);
+        uint256 owed = ac.earningsOf(id, alice) + ac.earningsOf(id, bob) + ac.earningsOf(id, carol);
+        assertLe(owed, ac.getModel(id).totalRevenue);
+    }
+
+    function test_fee_rounds_up_on_priced_models() public {
+        uint256 id = _createWith(address(usd), 1, ActualCompute.JoinPolicy.Open);
+        _ask(id, 19);
+        assertEq(ac.platformFees(address(usd)), 1);
+    }
+
+    function test_unlisted_token_stops_payments() public {
+        uint256 id = _create();
+        vm.prank(owner);
+        ac.setAllowedToken(address(usd), false);
+        vm.prank(user);
+        vm.expectRevert(ActualCompute.TokenNotAllowed.selector);
+        ac.payForQuery(id, 1_000_000, bytes32(0), "site");
+    }
+
+    function test_platform_fees_not_to_zero_address() public {
+        uint256 id = _create();
+        _ask(id, 1_000_000);
+        vm.prank(owner);
+        vm.expectRevert(ActualCompute.BadField.selector);
+        ac.withdrawPlatformFees(address(usd), address(0));
+    }
 }
